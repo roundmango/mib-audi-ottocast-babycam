@@ -44,6 +44,8 @@ static int s_shown(cam_sink_t *s) { (void)s; return cam_present_shown(); }
 
 static void s_want(cam_sink_t *s, int on) { (void)s; cam_present_want(on); }
 
+static int s_vc(cam_sink_t *s, char mode, int ms) { (void)s; return cam_present_vc(mode, ms); }
+
 static void s_hide(cam_sink_t *s) { (void)s; cam_present_hide(); cam_present_wipe(); }
 
 static void s_clear(cam_sink_t *s) {
@@ -71,7 +73,7 @@ cam_sink_t *sink_omx_create(void) {
     /* Mod finding: opening a decoder while the cluster encoder shuts down can
      * wedge the video core. Always take the long settle. */
     setenv("ALTSCREEN_OMX_SETTLE_MS", "2000", 0);
-    o->base.place = s_place; o->base.shown = s_shown; o->base.want = s_want;
+    o->base.place = s_place; o->base.shown = s_shown; o->base.want = s_want; o->base.vc = s_vc;
     o->base.data = s_data; o->base.hide = s_hide;
     o->base.clear = s_clear; o->base.close = s_close; o->base.priv = o;
     return &o->base;

@@ -12,6 +12,9 @@
  * Control: datagrams to 127.0.0.1:CTL_PORT (sent by the console-button hook):
  *   T toggle   1 show   0 hide   P button pressed   E start move/resize
  *   M dx dy move (pixels)   Z n resize (knob steps)   e finish and save
+ *   V s|c|f  quick look on the driver display (Sport, Classic, large map); it
+ *            must be repeated within VC_MS or it ends by itself. v ends it.
+ * V is answered with '1' (live picture ready), '2' (video starting) or '0'.
  * P and E are answered with '1' (handled) or '0' (no camera: let the car's own
  * function run). SIGUSR1 also toggles. The port is also the single-instance
  * lock: a second copy waits, idle, until it is free.
@@ -20,6 +23,7 @@
  *   BABYCAM_RECONNECT_MS (2000)  BABYCAM_CONNECT_MS (4000)
  *   BABYCAM_STALE_MS (2000)      BABYCAM_DEAD_MS (8000)
  *   BABYCAM_VISIBLE (0 = start hidden)
+ *   BABYCAM_WARM (1 = run the video from the start even when hidden)
  *   BABYCAM_STATE  file remembering shown/hidden across restarts (optional)
  *   BABYCAM_TILE  x,y,w,h      BABYCAM_TILE_FILE  where a moved tile is remembered
  *   BABYCAM_LINK_IP  our address on the dongle link; connect from there only
@@ -51,6 +55,8 @@
 #define MAX_MSG   (4u * 1024u * 1024u)
 #define SLICE_MS  100
 #define EDIT_MS   10000
+#define VC_MS     1500
+#define VC_START_MS 8000
 #define DISP_W    1024
 #define DISP_H    480
 
@@ -73,6 +79,7 @@ static struct {
      * is the risky part. So: once shown, the stream runs until CarPlay ends
      * and hiding only stops drawing; restarts are spaced out and limited. */
     int run, starts, max_starts, gap_ms;
+    int vc; uint64_t run_since;
 } g;
 
 static void on_term(int s) { (void)s; g_term = 1; }
@@ -198,7 +205,7 @@ static void end_edit(void) {
     save_tile();
 }
 
-/* One control message. Returns the answer for P and E, else 0. */
+/* One control message. Returns the answer for P, E and V, else 0. */
 static char command(const char *m) {
     int a, b;
     switch (m[0]) {
@@ -226,6 +233,18 @@ static char command(const char *m) {
         }
         break;
     case 'e': end_edit(); break;
+    case 'V':
+        if (m[1] != ' ' || !m[2] || !strchr("scf", m[2])) return '0';
+        if (!g.run) { g.run = 1; g.run_since = now_ms(); }
+        a = g.sink->vc(g.sink, m[2], VC_MS);
+        if (a && !g.vc) event("driver display on (%c)", m[2]);
+        if (a) { g.vc = 1; return '1'; }
+        return g.connected || (g.run_since && now_ms() - g.run_since < VC_START_MS) ? '2' : '0';
+    case 'v':
+        (void)g.sink->vc(g.sink, 0, 0);
+        if (g.vc) event("driver display off");
+        g.vc = 0;
+        break;
     }
     return 0;
 }
@@ -243,7 +262,7 @@ static int control(void) {
             load_visible();                /* as the previous instance left it */
             load_tile();
             g.sink->want(g.sink, g.visible);
-            if (g.visible) g.run = 1;
+            if (g.visible || env_int("BABYCAM_WARM", 0)) g.run = 1;
             fprintf(stderr, "[overlay] ready, tile %s\n", g.visible ? "on" : "off");
         }
     }

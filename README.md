@@ -1,12 +1,16 @@
-# babycam
+# mib-audi-ottocast-babycam
 
-Shows a baby camera in a small window over wireless CarPlay on an Audi MMI (MHI2Q, MU1316).
+Shows an Ottocast baby camera in a small window over wireless CarPlay on an Audi MMI (MIB2 High, MHI2Q, MU1316), on the
+centre screen or in the Virtual Cockpit.
 
 ![Preview, drawn with the real shader over a made-up map](overlay/preview/preview.png)
 
     camera -> dongle running its own Linux (5 GHz access point) -> car USB -> window over CarPlay
 
-A hobby project for one car and one camera. It is published to read and learn from, not as something to install.
+A hobby project for one car and one camera. It is published to read and learn from, not as something ready to install.
+
+**Status:** window, move and resize work in the car. A first version of the Virtual Cockpit picture did too. The buttons below are
+tested on a computer only, not in the car yet.
 
 ## Warnings
 - It changes files on the car's MMI and needs custom software on the dongle. Both can stop working. Your risk; no warranty.
@@ -18,16 +22,26 @@ A hobby project for one car and one camera. It is published to read and learn fr
 - `overlay/`: program in the car (QNX) that decodes and draws the picture. The look is in `tile_shader.h`.
 - `hmi/`: button, touchpad and knob handling, added to the CarPlay mod's `carplay_hook.jar`.
 - `car/`: SD card installer and uninstaller, with tests.
-- `linux-ram/`: sources and settings for the dongle's Linux (Allwinner V851s3). Incomplete: no firmware, camera messages or flashing tools.
+- `linux-ram/`: the dongle: getting in, backing up, our own Linux, flashing, and the camera's protocol. **[Setup guide](linux-ram/README.md)**.
+  No firmware or recorded camera messages included.
 - `MacApp/`: small viewer for testing the dongle on a Mac.
 
-Controls: the unlabelled button right of the knob. Press: show or hide. Hold: move (touchpad) and resize (knob).
+Controls, on the unlabelled button right of the knob while CarPlay is on screen:
+
+| Button | Does |
+|---|---|
+| One press | Show or hide on the centre screen |
+| Two quick presses | Show in the Virtual Cockpit for 10 seconds, over the CarPlay map; two more end it early |
+| Hold | Move (touchpad) and resize (knob) on the centre screen |
 
 ## How it hooks into the CarPlay mod
 Against pre-release 2026-12-26 (17:50). Seen on one car only (MHI2Q_US_AUG22_P5145).
 
 - **Start:** one added line in `carplay_monitor.sh` starts `babycam_start.sh`, before the renderers. The camera waits 25 s so the cluster map is up first.
 - **Picture:** its own process and a full-screen transparent window, displayable 96, listed in main context 78 by a patched `DisplayManagerMIB2High`. The decoder is the mod's `sink_omx_qnx.c`, nearly unchanged.
+- **Virtual Cockpit:** a second window, displayable 95, on terminal 1. Contexts 83-85 are copies of the mod's 80-82 with 95 added.
+  The only hook is the 250 ms `getCurrentContextID` check in `AltScreenModule.switchLoop`, so switching stays on the mod's own
+  thread, and the mod always sees its own context number. Which cockpit tab is open cannot be read on this car.
 - **Input:** `CursorPad` and `CarplayDSILifecycleController$TerminalModeDSIKeyEventsController` are patched to pass events through `BabyCam.java`. The right softkey (HMI code 11) is used because it did nothing in CarPlay. RADIO and the favourites are untouched.
 - **Link:** the dongle appears as a USB ECM network adapter. Only the interface with the dongle's own MAC address is configured.
 
@@ -49,5 +63,6 @@ Built on [mib2q-carplay-rgi](https://github.com/luka-dev/mib2q-carplay-rgi), Cop
 `overlay/decoder/` is copied from it (`sink_omx_qnx.c` has small changes, listed in its README), and `overlay/cam_present.c` is based on it.
 
 This project is licensed under the GNU General Public License v3.0 or later, see [LICENSE](LICENSE), except the Linux kernel
-parts in `linux-ram/` (kernel settings, device tree and `wlanstub`), which are GPL-2.0 like the kernel.
+parts in `linux-ram/` (kernel settings, device tree and `wlanstub`), which are GPL-2.0 like the kernel, and `linux-ram/fel/syterkit.patch`,
+which is GPL-2.0-or-later like [SyterKit](https://github.com/YuzukiHD/SyterKit).
 No Audi, Apple, Ottocast or camera software is included.

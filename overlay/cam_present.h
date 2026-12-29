@@ -24,6 +24,11 @@ void cam_present_wipe(void);
 /* 1 while a live picture is on the screen. */
 int cam_present_shown(void);
 
+/* Driver display quick look. mode s, c or f (layout) keeps it on for ms more;
+ * 0 ends it. 1 = a live picture is in the window, so it may be shown now. */
+int cam_present_vc(char mode, int ms);
+int cam_vc_rect(char mode, int src_w, int src_h, cam_rect_t *out);
+
 /* Moving and resizing (cam_edit.c). x,y are where the finger put it; the rect is snapped. */
 typedef struct { int dw, dh, x, y, w, h; } cam_edit_t;
 cam_rect_t cam_edit_rect(const cam_edit_t *e);

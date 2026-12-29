@@ -17,6 +17,7 @@ public final class BabyCamPatch {
     static final String DM_SHA = "2bd838105cfbf32d976201a0fda8fb48bc83bc9917f38ee2cb91824b33c62322";
     static final String PAD = "com/luka/carplay/input/CursorPad.class";
     static final String KEYS = "de/audi/app/terminalmode/dsi/carplay/CarplayDSILifecycleController$TerminalModeDSIKeyEventsController.class";
+    static final String ALT = "com/luka/carplay/core/AltScreenModule.class";
     static final String CAM = "com/babycam/BabyCam";
 
     static void need(boolean ok, String msg) { if (!ok) throw new IllegalStateException(msg); }
@@ -63,6 +64,68 @@ public final class BabyCamPatch {
             }
         }
         need(edits == 1, "expected one {16,97,59}, found " + edits);
+        return write(c);
+    }
+
+    /** Cluster contexts 83-85: the mod's 80-82 with the camera (95) behind the turn arrows, over the map. */
+    static byte[] clusterContexts(byte[] in) {
+        ClassNode c = read(in);
+        MethodNode m = method(c, "defineContexts", "()V");
+        String dc = "org/dsi/ifc/displaymanagement/DisplayContext";
+        int size = 0, put = 0;
+        AbstractInsnNode last = null;
+        for (AbstractInsnNode i = m.instructions.getFirst(); i != null; i = i.getNext()) {
+            if (i.getOpcode() == Opcodes.ANEWARRAY && i.getPrevious().getOpcode() == Opcodes.BIPUSH && arg(i.getPrevious()) == 83) {
+                ((IntInsnNode) i.getPrevious()).operand = 86; size++;
+            }
+            if (i.getOpcode() == Opcodes.AASTORE) last = i;   // dc[82] is the last one defined here
+        }
+        need(size == 1 && last != null, "context table not as expected");
+        FieldInsnNode table = null;
+        AbstractInsnNode i = last;
+        while (!(i instanceof FieldInsnNode)) i = i.getPrevious();
+        table = (FieldInsnNode) i;
+        AbstractInsnNode id = table.getNext();
+        need(table.name.equals("dc") && id.getOpcode() == Opcodes.BIPUSH && arg(id) == 82, "dc[82] not last");
+        int[][] add = { { 83, 98, 101, 102, 95, 99 }, { 84, 95, 99 }, { 85, 98, 101, 102, 95, 33 } };
+        InsnList l = new InsnList();
+        for (int[] a : add) {
+            l.add(aload(0));
+            l.add(new FieldInsnNode(Opcodes.GETFIELD, table.owner, table.name, table.desc));
+            l.add(new IntInsnNode(Opcodes.BIPUSH, a[0]));
+            l.add(new TypeInsnNode(Opcodes.NEW, dc));
+            l.add(new InsnNode(Opcodes.DUP));
+            l.add(new IntInsnNode(Opcodes.BIPUSH, a[0]));
+            l.add(new InsnNode(Opcodes.ICONST_0 + a.length - 1));
+            l.add(new IntInsnNode(Opcodes.NEWARRAY, Opcodes.T_INT));
+            for (int k = 1; k < a.length; k++) {
+                l.add(new InsnNode(Opcodes.DUP));
+                l.add(new InsnNode(Opcodes.ICONST_0 + k - 1));
+                l.add(new IntInsnNode(Opcodes.BIPUSH, a[k]));
+                l.add(new InsnNode(Opcodes.IASTORE));
+            }
+            l.add(new MethodInsnNode(Opcodes.INVOKESPECIAL, dc, "<init>", "(I[I)V", false));
+            l.add(new InsnNode(Opcodes.AASTORE));
+        }
+        m.instructions.insert(last, l);
+        return write(c);
+    }
+
+    /** The mod's quarter-second look at the driver display goes through BabyCam.cluster. */
+    static byte[] altScreen(byte[] in) {
+        ClassNode c = read(in);
+        String dm = "de/audi/atip/hmi/view/IDisplayManager";
+        MethodNode m = method(c, "switchLoop", "()V");
+        int edits = 0;
+        for (AbstractInsnNode i = m.instructions.getFirst(); i != null; i = i.getNext())
+            if (i instanceof MethodInsnNode && ((MethodInsnNode) i).name.equals("getCurrentContextID")
+                    && ((MethodInsnNode) i).owner.equals(dm)) {
+                MethodInsnNode ours = new MethodInsnNode(Opcodes.INVOKESTATIC, CAM, "cluster", "(L" + dm + ";I)I", false);
+                m.instructions.set(i, ours);
+                i = ours;
+                edits++;
+            }
+        need(edits == 1, "expected one context check, found " + edits);
         return write(c);
     }
 
@@ -153,12 +216,13 @@ public final class BabyCamPatch {
                 ZipEntry e = en.nextElement();
                 need(!e.getName().startsWith("com/babycam/"), "already patched: " + e.getName());
                 byte[] data = all(in.getInputStream(e));
-                if (e.getName().equals(DM)) { data = displayManager(data); done++; }
+                if (e.getName().equals(DM)) { data = clusterContexts(displayManager(data)); done++; }
                 else if (e.getName().equals(PAD)) { data = cursorPad(data); done++; }
                 else if (e.getName().equals(KEYS)) { data = keys(data); done++; }
+                else if (e.getName().equals(ALT)) { data = altScreen(data); done++; }
                 put(out, e.getName(), data, e.getMethod(), e.getTime());
             }
-            need(done == 3, "patched " + done + " of 3 classes");
+            need(done == 4, "patched " + done + " of 4 classes");
             String[] ours = new File(a[2], "com/babycam").list();
             Arrays.sort(ours);
             for (String n : ours) put(out, "com/babycam/" + n, Files.readAllBytes(Paths.get(a[2], "com/babycam", n)), ZipEntry.DEFLATED, time);

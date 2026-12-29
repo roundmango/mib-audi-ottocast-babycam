@@ -50,8 +50,126 @@ public final class HookTest {
         boolean d = hard(k, "PRESSED"); Thread.sleep(ms); boolean u = hard(k, "RELEASED"); Thread.sleep(500);
         return messages() + "|" + (d ? "y" : "n") + (u ? "y" : "n");
     }
+    /** Two quick presses. "y" for each half that was ours. */
+    static String twice() throws Exception {
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < 2; i++) { if (i > 0) Thread.sleep(100); s.append(hard(R, "PRESSED") ? "y" : "n"); Thread.sleep(40); s.append(hard(R, "RELEASED") ? "y" : "n"); }
+        Thread.sleep(50);
+        return s.toString();
+    }
     static final StringBuffer got = new StringBuffer();
     static volatile char answer = '1';              // 0: camera_overlay does not answer
+    static volatile char vcAnswer = '1';
+
+    // ---- driver display: the mod's own switching thread against a fake display ----
+    static volatile int cluster = 74;               // what the driver display shows
+    static volatile boolean clusterRefuses, clusterBreaks;
+    static final StringBuffer path = new StringBuffer();
+    static Object display() {
+        final Class<?> t = de.audi.atip.hmi.view.IDisplayManager.class;
+        return Proxy.newProxyInstance(HookTest.class.getClassLoader(), new Class<?>[] { t }, new InvocationHandler() {
+            public Object invoke(Object p, Method m, Object[] a) {
+                if (m.getName().equals("getCurrentContextID")) return cluster;
+                if (m.getName().equals("switchContext")) {
+                    int to = (Integer) a[0];
+                    path.append(to).append(' ');
+                    if (to > 82 && clusterBreaks) throw new IllegalStateException("display");
+                    if (!(to > 82 && clusterRefuses)) cluster = to;
+                }
+                Class<?> r = m.getReturnType();
+                return r == boolean.class ? (Object) false : r == int.class ? (Object) 0 : null;
+            }
+        });
+    }
+    static void want(int ctx) throws Exception {
+        Class<?> c = com.luka.carplay.core.AltScreenModule.class;
+        Object lock = field(c, "LOCK").get(null);
+        synchronized (lock) { field(c, "desiredCtx").setInt(null, ctx); lock.notifyAll(); }
+    }
+    static boolean until(int ctx, long ms) throws Exception {
+        for (long end = System.currentTimeMillis() + ms; System.currentTimeMillis() < end; Thread.sleep(10)) if (cluster == ctx) return true;
+        return false;
+    }
+    static void driverDisplay(File env) throws Exception {
+        Class<?> c = com.luka.carplay.core.AltScreenModule.class;
+        config(env, "BABYCAM_KEY=right\nBABYCAM_VC_SECONDS=2\n");
+        String r = press(R, 100); check(r.equals("P|yy"), "one press: centre screen " + r);
+        r = twice() + messages(); check(r.equals("yyyy1"), "no CarPlay map up there: two presses show it on the centre screen, never hide it " + r);
+        final Object alt = unsafe.allocateInstance(c);
+        field(c, "dm").set(alt, display()); field(c, "rendererReady").setBoolean(null, true);
+        field(c, "currentCtx").setInt(null, -1); field(c, "desiredCtx").setInt(null, 81);
+        final Method loop = c.getDeclaredMethod("switchLoop"); loop.setAccessible(true);
+        Thread w = new Thread() { public void run() { try { loop.invoke(alt); } catch (Exception e) { e.printStackTrace(); } } };
+        w.setDaemon(true); w.start();
+        check(until(81, 2000) && path.toString().equals("72 81 "), "the mod reaches its own map as always: " + path);
+        Thread.sleep(700); path.setLength(0); got.setLength(0); Thread.sleep(800);
+        check(path.length() == 0 && messages().equals(""), "nothing happens up there without a press");
+
+        r = press(R, 60); check(r.equals("P|yy") && path.length() == 0, "one press never touches the driver display " + r); got.setLength(0);
+        twice(); check(until(84, 1500), "two presses: camera over the map"); check(path.toString().equals("84 "), "straight there: " + path);
+        want(80); check(until(83, 1500), "a turn comes up: arrows and camera " + path);
+        want(82); check(until(85, 1500), "the car's own map: also"); want(81); Thread.sleep(2800); check(cluster == 81, "and back to the map alone"); got.setLength(0);
+        long t0 = System.currentTimeMillis(); twice(); check(until(84, 1500) && until(81, 3500) && System.currentTimeMillis() - t0 > 2000, "ends by itself " + path + " bad=" + field(BabyCam.class, "vcBad").get(null)); Thread.sleep(500);
+        check(cluster == 81 && messages().matches("V f 0 (V f )+v"), "repeated while on, then told to stop");
+        path.setLength(0); twice(); until(84, 1500); twice(); check(until(81, 900), "two presses again ends it sooner " + path); Thread.sleep(400);
+        got.setLength(0); twice(); check(until(84, 1500), "two presses once more"); Thread.sleep(900); r = messages();
+        check(r.matches("V f 0( V f)*"), "it leaves the centre screen once it is up there, and nothing toggles that " + r);
+        press(R, 60); check(until(81, 400), "one press during a look ends it"); Thread.sleep(600); path.setLength(0);
+        twice(); until(84, 1500); got.setLength(0); hard(R, "PRESSED"); hard(R, "RELEASED"); Thread.sleep(700); r = messages();
+        check(r.matches("(V f )*v P") && cluster == 81, "and shows it on the centre screen " + r); path.setLength(0);
+        got.setLength(0); hard(R, "PRESSED"); hard(R, "RELEASED"); Thread.sleep(650); hard(R, "PRESSED"); hard(R, "RELEASED"); Thread.sleep(600); r = messages();
+        check(r.equals("P P") && path.length() == 0, "two slow presses: shown, then hidden, centre screen only " + r);
+        hard(R, "PRESSED"); hard(R, "RELEASED"); Thread.sleep(60); r = press(R, 900); check(r.equals("E|yy") && path.length() == 0, "press then hold: only move/resize " + r);
+        r = press(R, 60); check(r.equals("P|yy") && path.length() == 0, "press while moving finishes at once " + r); messages();
+
+        twice(); until(84, 1500); vcAnswer = '2'; check(until(81, 2300), "video stops: the map comes back"); vcAnswer = 0; Thread.sleep(600);
+        path.setLength(0); got.setLength(0); twice(); Thread.sleep(700); r = messages(); check(path.length() == 0, "camera program gone: display never touched " + r);
+        vcAnswer = '0'; got.setLength(0); twice(); Thread.sleep(500); hard("BACK", "PRESSED"); r = messages();
+        check(path.length() == 0, "no camera: display never touched " + r);
+        vcAnswer = '2'; got.setLength(0); twice(); Thread.sleep(900); check(path.length() == 0, "video still starting: waits"); vcAnswer = '1'; check(until(84, 1500), "then shows"); until(81, 4000); Thread.sleep(500);
+
+        twice(); until(84, 1500); want(74); check(until(74, 1500), "CarPlay ends during a look: the car's own display"); Thread.sleep(2600); check(cluster == 74, "and stays");
+        want(81); until(81, 2000); Thread.sleep(800);
+        answer = 0; press(R, 60); path.setLength(0); r = twice(); check(r.equals("yyyy") && until(84, 1500), "camera program slow to answer: two presses still count as two"); answer = '1'; until(81, 4000); Thread.sleep(500);
+        config(env, "BABYCAM_KEY=right\nBABYCAM_VC_SECONDS=0\n"); path.setLength(0); r = press(R, 60); check(r.equals("P|yy") && path.length() == 0, "0 seconds: off, press as before " + r);
+        config(env, "BABYCAM_KEY=right\nBABYCAM_VC_SECONDS=2\n");
+        clusterRefuses = true; path.setLength(0); twice(); Thread.sleep(2000); String p = path.toString(); Thread.sleep(600);
+        check(cluster == 81 && p.equals("84 84 84 ") && path.toString().equals(p), "the car refuses: three tries, then never again " + path);
+        messages(); twice(); r = messages(); check(r.equals("1"), "then two presses show it on the centre screen " + r); clusterRefuses = false;
+        field(BabyCam.class, "vcBad").setBoolean(null, false); clusterBreaks = true; path.setLength(0); twice(); Thread.sleep(1800);
+        check(cluster == 81 && path.toString().equals("84 "), "switching throws: map stays, not tried again " + path); clusterBreaks = false;
+        field(BabyCam.class, "vcBad").setBoolean(null, false);
+        Method lay = BabyCam.class.getDeclaredMethod("layout"); lay.setAccessible(true); String seen = "";
+        Class<?> st = Class.forName("com.luka.carplay.core.AltscreenControlServer");
+        for (int size = 0; size < 2; size++) for (String n : new String[] { "STYLE_SPORT", "STYLE_CLASSIC", "STYLE_UNKNOWN" }) {
+            field(c, "desiredViewAreaMode").setInt(null, size); field(c, "clusterStyle").setInt(null, field(st, n).getInt(null));
+            seen += lay.invoke(null);
+        }
+        check(seen.equals("fffscs"), "large map, Sport and Classic are told apart: " + seen);
+        cluster = 84; check(until(81, 1000), "left over camera display is taken away");
+        cluster = 72; check(until(81, 1500), "the mod's own repair still works");
+        config(env, "BABYCAM_KEY=right\n");
+        check(w.isAlive(), "the mod's thread is alive");
+    }
+
+    static void contexts() throws Exception {
+        Class<?> c = Class.forName("de.audi.tghu.fwhmi.DisplayManagerMIB2High");
+        Object d = unsafe.allocateInstance(c);
+        field(c, "framework").set(d, fake(de.audi.atip.base.IFrameworkAccess.class));
+        Method m = c.getDeclaredMethod("defineContexts"); m.setAccessible(true); m.invoke(d);
+        Object[] dc = (Object[]) field(c, "dc").get(d);
+        String[] w = { "[98, 101, 102, 99]", "[99]", "[98, 101, 102, 33]", "[98, 101, 102, 95, 99]", "[95, 99]", "[98, 101, 102, 95, 33]" };
+        StringBuilder s = new StringBuilder();
+        for (int i = 0; i < 6; i++) {
+            String have = Arrays.toString((int[]) dc[80 + i].getClass().getMethod("getDisplayableList").invoke(dc[80 + i]));
+            if (!have.equals(w[i])) throw new AssertionError("context " + (80 + i) + " is " + have);
+        }
+        check(dc.length == 86, "driver display contexts 80-82 unchanged, 83-85 are the same with the camera");
+        for (int i = 0; i < 83; i++) if (dc[i] != null) for (int x : (int[]) dc[i].getClass().getMethod("getDisplayableList").invoke(dc[i]))
+            if (x == 95) throw new AssertionError("95 in " + i);
+        check(true, "no other context has the driver display window");
+    }
+
     static String messages() throws Exception { Thread.sleep(80); String s = got.toString().trim(); got.setLength(0); return s; }
 
     static Object touch(int id, int x, int y, int fingers, boolean palm) throws Exception {
@@ -103,6 +221,7 @@ public final class HookTest {
         Thread rx = new Thread() { public void run() { try { for (;;) {
             DatagramPacket p = new DatagramPacket(new byte[64], 64); fbox.receive(p);
             String m = new String(p.getData(), 0, p.getLength()); got.append(m).append(' ');
+            if (m.startsWith("V ") && vcAnswer != 0) fbox.send(new DatagramPacket(new byte[] { (byte) vcAnswer }, 1, p.getSocketAddress()));
             if ((m.equals("P") || m.equals("E")) && answer != 0) fbox.send(new DatagramPacket(new byte[] { (byte) answer }, 1, p.getSocketAddress()));
         } } catch (Exception e) { e.printStackTrace(); } } };
         rx.setDaemon(true); rx.start();
@@ -147,6 +266,8 @@ public final class HookTest {
         press(R, 900); screen = 1234; check(!down(1, 1) && !turn(1) && messages().equals("e"), "leaving CarPlay finishes"); screen = 3200000;
         BabyCam.editMs = 300; press(R, 900); check(!turn(1) && messages().equals("e"), "ends by itself when idle"); BabyCam.editMs = 9000;
 
+        driverDisplay(env); contexts();
+
         config(env, "BABYCAM_KEY=left\n"); r = press(L, 100) + press(R, 100); check(r.equals("P|yy|nn"), "button is configurable " + r);
         for (String bad : new String[] { "none", "", "back", "radio" }) { config(env, "BABYCAM_KEY=" + bad + "\n"); r = press(R, 10); check(r.equals("|nn"), "BABYCAM_KEY=" + bad + ": off"); }
         env.delete(); r = press(R, 10); check(r.equals("|nn"), "no babycam.env: stock");
@@ -159,10 +280,12 @@ public final class HookTest {
             if (i == null || i.getCrc() != o.getCrc() || i.getSize() != o.getSize()) diff.add((i == null ? "+" : "~") + o.getName());
         }
         Collections.sort(diff);
-        check(diff.toString().equals("[+com/babycam/BabyCam$1.class, +com/babycam/BabyCam$2.class, +com/babycam/BabyCam.class, "
-            + "~com/luka/carplay/input/CursorPad.class, "
+        List<String> not = new ArrayList<String>();
+        int ours = 0;
+        for (String d : diff) if (d.matches("\\+com/babycam/BabyCam(\\$\\d+)?\\.class")) ours++; else not.add(d);
+        check(not.toString().equals("[~com/luka/carplay/core/AltScreenModule.class, ~com/luka/carplay/input/CursorPad.class, "
             + "~de/audi/app/terminalmode/dsi/carplay/CarplayDSILifecycleController$TerminalModeDSIKeyEventsController.class, "
-            + "~de/audi/tghu/fwhmi/DisplayManagerMIB2High.class]") && out.size() == in.size() + 3, "jar differs only in " + diff);
+            + "~de/audi/tghu/fwhmi/DisplayManagerMIB2High.class]") && out.size() == in.size() + ours, "jar differs only in " + diff);
         for (String d : diff) {
             ClassNode c = new ClassNode();
             new ClassReader(out.getInputStream(out.getEntry(d.substring(1)))).accept(c, 0);

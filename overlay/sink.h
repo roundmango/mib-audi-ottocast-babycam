@@ -23,6 +23,8 @@ struct cam_sink {
     int  (*shown)(cam_sink_t *s);
     /* 0 = keep decoding but draw nothing. Never starts or stops the decoder. */
     void (*want)(cam_sink_t *s, int on);
+    /* Driver display quick look, see cam_present_vc. */
+    int  (*vc)(cam_sink_t *s, char mode, int ms);
     void *priv;
 };
 

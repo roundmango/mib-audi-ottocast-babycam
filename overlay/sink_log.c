@@ -47,6 +47,8 @@ static void s_place(cam_sink_t *s, int x, int y, int w, int h, int border) {
 static int s_shown(cam_sink_t *s) { return ((log_sink_t *)s->priv)->shown; }
 static void s_want(cam_sink_t *s, int on) { (void)s; fprintf(stderr, "[overlay] picture %s\n", on ? "wanted" : "hidden"); }
 
+static int s_vc(cam_sink_t *s, char mode, int ms) { (void)ms; return mode && ((log_sink_t *)s->priv)->shown; }
+
 static void s_hide(cam_sink_t *s) {
     log_sink_t *l = (log_sink_t *)s->priv;
     if (l->shown) fprintf(stderr, "[overlay] tile HIDDEN\n");
@@ -64,7 +66,7 @@ static void s_close(cam_sink_t *s) { s_clear(s); }
 cam_sink_t *sink_log_create(void) {
     log_sink_t *l = (log_sink_t *)calloc(1, sizeof(*l));
     if (!l) return NULL;
-    l->base.place = s_place; l->base.shown = s_shown; l->base.want = s_want;
+    l->base.place = s_place; l->base.shown = s_shown; l->base.want = s_want; l->base.vc = s_vc;
     l->base.data = s_data; l->base.hide = s_hide;
     l->base.clear = s_clear; l->base.close = s_close; l->base.priv = l;
     return &l->base;

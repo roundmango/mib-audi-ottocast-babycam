@@ -82,6 +82,9 @@ run 20 rules.txt        show "$R"/etc/usblauncher*.lua "$R"/mnt/system/etc/usbla
 run 20 log.txt          sloginfo
 run 10 babycam_log.txt  show "$R"/tmp/babycam.log "$R"/tmp/babycam_link "$R"/tmp/babycam_visible "$R"/mnt/persist/carplay/babycam_tile "$R"/mnt/persist/carplay/babycam_events.old "$R"/mnt/persist/carplay/babycam_events
 run 10 carplay_log.txt  show "$R"/tmp/carplay_wrapper.log
+run 20 carplay_java.txt show "$R"/tmp/carplay_java.log
+# Wireless CarPlay: which phones asked, and what they were told. Holds phone names and addresses.
+run 20 wireless_log.txt show "$R"/tmp/carplay_wireless.log.old "$R"/tmp/carplay_wireless.log "$R"/tmp/carplay_settings "$R"/mnt/persist/carplay/wireless_policy.conf "$R"/tmp/carplay_rfcomm_active "$R"/tmp/carplay_bt_fallback "$R"/tmp/carplay_hfp_active
 run 10 hooks.txt        ls -la "$R/mnt/app/root/hooks" "$R/mnt/app/eso/hmi/lsd/jars"
 # Copies of the network drivers, to check on the Mac which devices they accept.
 for x in "$R"/lib/dll/devnp-ecm*.so "$R"/mnt/app/armle/lib/dll/devnp-ecm*.so "$R"/mnt/system/lib/dll/devnp-ecm*.so; do

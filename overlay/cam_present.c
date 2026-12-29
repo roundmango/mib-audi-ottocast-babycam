@@ -1,8 +1,4 @@
 /*
- * Copyright (c) 2026 LuKa (@LuKa_dev) for the parts taken from mib2q-carplay-rgi
- * (screen_egl_present.c, cursor_overlay.c). Modified December 2026 for babycam.
- * SPDX-License-Identifier: GPL-3.0-or-later
- *
  * Camera tile presenter: decoder-native tiled buffers -> external EGL image ->
  * a small rectangle in a transparent full-screen managed window, displayable 96,
  * which the patched DisplayManager lists in main context 78 (the CarPlay screen).
@@ -42,6 +38,12 @@
 #define QCOM_VIDEO_USAGE  0x484             /* exactly this: see the mod's note */
 #define SWAP_INTERVAL     2
 #define SLOW_DRAW_MS 20
+/* Second window, for the driver display: listed only in the camera's own
+ * cluster contexts 83-85, which BabyCam.java selects for a quick look. */
+#define VC_DISPLAYABLE    "95"
+#define VC_W 1440
+#define VC_H 542
+#define VC_MAX_FAILS 3
 
 #ifndef EGL_NATIVE_PIXMAP_KHR
 #define EGL_NATIVE_PIXMAP_KHR 0x30b0
@@ -87,6 +89,15 @@ struct screen_egl_present {
     uint64_t anim_ms, slow_sum;
     unsigned slow_n;
 
+    struct vc {
+        screen_window_t win;
+        EGLSurface surf;
+        int adopted, blank, plain, fails, slow, check_in;
+        float op;
+        uint64_t anim_ms, retry_ms, slow_sum;
+        unsigned slow_n;
+    } vc;
+
     pthread_mutex_t gl_lock;
     unsigned long frames, failures;
     int check_in;                           /* frames until the next window check */
@@ -101,6 +112,12 @@ static int vis_want = 1;                    /* 0 = the user hid the picture */
 static screen_egl_present_t *cur;           /* the one presenter, for wipe */
 static uint64_t vis_fresh_ms;               /* when the last picture was drawn */
 static int vis_stale_ms = 2000;
+
+/* Driver display, also under vis_lock. */
+static screen_window_t vc_win;
+static int vc_on, vc_live, vc_adopted;
+static uint64_t vc_fresh_ms, vc_born_ms, vc_until;
+static char vc_mode;
 
 static uint64_t now_ms(void) {
     struct timespec t;
@@ -117,6 +134,46 @@ static void vis_set(int on) {
     }
     vis_on = on;
     (void)screen_flush_context(vis_ctx, 0);
+}
+
+static void vc_set(int on) {
+    if (!vc_win || vc_on == on) return;
+    if (screen_set_window_property_iv(vc_win, SCREEN_PROPERTY_VISIBLE, &on) != 0) return;
+    vc_on = on;
+    if (!on) vc_live = 0;
+    (void)screen_flush_context(vis_ctx, 0);
+}
+
+/* Where the picture goes: s Sport, left of the dial. c Classic, between the
+ * dials. f large map. The areas are the map's own free areas, clear of the
+ * dials, the turn arrows and the bars the display draws itself. */
+int cam_vc_rect(char mode, int src_w, int src_h, cam_rect_t *out) {
+    cam_rect_t a;
+    int w, h;
+    if (mode == 's') a = (cam_rect_t){ 108, 88, 348, 294 };
+    else if (mode == 'c') a = (cam_rect_t){ 538, 88, 360, 294 };
+    else if (mode == 'f') a = (cam_rect_t){ 330, 88, 780, 294 };
+    else return -1;
+    if (src_w <= 0 || src_h <= 0) return -1;
+    a.x += 9; a.y += 9; a.w -= 18; a.h -= 18;       /* room for the glass rim */
+    w = a.w; h = w * src_h / src_w;
+    if (h > a.h) { h = a.h; w = h * src_w / src_h; }
+    out->x = a.x + (a.w - w) / 2; out->y = a.y + (a.h - h) / 2; out->w = w; out->h = h;
+    return 0;
+}
+
+int cam_present_vc(char mode, int ms) {
+    uint64_t now = now_ms();
+    int live;
+    pthread_mutex_lock(&vis_lock);
+    if (mode) { vc_mode = mode; vc_until = now + (uint64_t)ms; }
+    else vc_until = 0;
+    /* Live only when the car has taken the window (or had time to) and a
+     * picture was drawn into it just now. */
+    live = mode && vc_win && vc_on && vc_live && now - vc_fresh_ms < 1000u &&
+           (vc_adopted || now - vc_born_ms > 1000u);
+    pthread_mutex_unlock(&vis_lock);
+    return live;
 }
 
 /* Placement wanted by the user; read once per picture. */
@@ -147,6 +204,7 @@ void cam_present_want(int on) {
 void cam_present_hide(void) {
     pthread_mutex_lock(&vis_lock);
     vis_set(0);
+    vc_set(0);
     pthread_mutex_unlock(&vis_lock);
 }
 
@@ -160,6 +218,7 @@ static void *vis_watchdog(void *arg) {
             vis_set(0);
             if (!vis_on) LOG("no new picture for %d ms: tile hidden\n", vis_stale_ms);
         }
+        if (vc_on && now_ms() - vc_fresh_ms >= (uint64_t)vis_stale_ms) vc_set(0);
         pthread_mutex_unlock(&vis_lock);
     }
     return NULL;
@@ -207,18 +266,19 @@ static screen_display_t find_display(screen_context_t ctx) {
     return NULL;                            /* it is the default display anyway */
 }
 
-static int open_window(screen_egl_present_t *p) {
+static screen_window_t make_window(screen_egl_present_t *p, const char *id, int w, int h, int interval) {
     int visible = 1, fmt = SCREEN_FORMAT_RGBA8888, usage = SCREEN_USAGE_OPENGL_ES2;
-    int over = SCREEN_TRANSPARENCY_SOURCE_OVER, interval = SWAP_INTERVAL;
+    int over = SCREEN_TRANSPARENCY_SOURCE_OVER;
     int size[2];
+    screen_window_t win = NULL;
     screen_display_t disp = find_display(p->ctx);
-    size[0] = p->width; size[1] = p->height;
-    if (screen_create_window(&p->win, p->ctx) != 0) { p->win = NULL; goto fail; }
+    size[0] = w; size[1] = h;
+    if (screen_create_window(&win, p->ctx) != 0) { win = NULL; goto fail; }
 #define SET_IV(prop, val) \
-    if (screen_set_window_property_iv(p->win, prop, val) != 0) goto fail
-    if (screen_set_window_property_cv(p->win, SCREEN_PROPERTY_ID_STRING,
-                                      (int)strlen(CAM_DISPLAYABLE), CAM_DISPLAYABLE) != 0) goto fail;
-    if (disp && screen_set_window_property_pv(p->win, SCREEN_PROPERTY_DISPLAY,
+    if (screen_set_window_property_iv(win, prop, val) != 0) goto fail
+    if (screen_set_window_property_cv(win, SCREEN_PROPERTY_ID_STRING,
+                                      (int)strlen(id), id) != 0) goto fail;
+    if (disp && screen_set_window_property_pv(win, SCREEN_PROPERTY_DISPLAY,
                                               (void **)&disp) != 0) goto fail;
     SET_IV(SCREEN_PROPERTY_VISIBLE, &visible);
     SET_IV(SCREEN_PROPERTY_FORMAT, &fmt);
@@ -227,10 +287,20 @@ static int open_window(screen_egl_present_t *p) {
     SET_IV(SCREEN_PROPERTY_BUFFER_SIZE, size);
     SET_IV(SCREEN_PROPERTY_TRANSPARENCY, &over);
 #undef SET_IV
-    if (screen_manage_window(p->win, CAM_GROUP) != 0) goto fail;
-    if (screen_create_window_buffers(p->win, 2) != 0) goto fail;
+    if (screen_manage_window(win, CAM_GROUP) != 0) goto fail;
+    if (screen_create_window_buffers(win, 2) != 0) goto fail;
     /* Before eglCreateWindowSurface: the driver snapshots it there. */
-    (void)screen_set_window_property_iv(p->win, SCREEN_PROPERTY_SWAP_INTERVAL, &interval);
+    (void)screen_set_window_property_iv(win, SCREEN_PROPERTY_SWAP_INTERVAL, &interval);
+    return win;
+fail:
+    LOG("window %s setup failed errno=%d\n", id, errno);
+    if (win) screen_destroy_window(win);
+    return NULL;
+}
+
+static int open_window(screen_egl_present_t *p) {
+    p->win = make_window(p, CAM_DISPLAYABLE, p->width, p->height, SWAP_INTERVAL);
+    if (!p->win) return -1;
     pthread_mutex_lock(&vis_lock);
     vis_ctx = p->ctx;
     vis_win = p->win;
@@ -240,27 +310,22 @@ static int open_window(screen_egl_present_t *p) {
     vis_fresh_ms = now_ms();
     pthread_mutex_unlock(&vis_lock);
     return 0;
-fail:
-    LOG("window setup failed errno=%d\n", errno);
-    if (p->win) screen_destroy_window(p->win);
-    p->win = NULL;
-    return -1;
 }
 
 /* 1 = the DisplayManager took the window back or it became invalid. */
-static int window_lost(screen_egl_present_t *p) {
+static int window_lost(screen_window_t win, int *adopted, const char *id) {
     char mgr[64];
     memset(mgr, 0, sizeof mgr);
     errno = 0;
-    if (screen_get_window_property_cv(p->win, SCREEN_PROPERTY_MANAGER_STRING,
+    if (screen_get_window_property_cv(win, SCREEN_PROPERTY_MANAGER_STRING,
                                       (int)sizeof mgr - 1, mgr) != 0)
         return errno == ENOENT || errno == EBADF || errno == EINVAL;
     if (strcmp(mgr, CAM_MANAGER) == 0) {
-        if (!p->adopted) LOG("displayable " CAM_DISPLAYABLE " adopted by the DisplayManager\n");
-        p->adopted = 1;
+        if (!*adopted) LOG("displayable %s adopted by the DisplayManager\n", id);
+        *adopted = 1;
         return 0;
     }
-    return p->adopted;
+    return *adopted;
 }
 
 /* ---- EGL / GLES ----------------------------------------------------------- */
@@ -454,6 +519,7 @@ screen_egl_present_t *screen_egl_present_create_output(int width, int height,
     p->width = width; p->height = height;
     p->box = cam_parse_rect(getenv("BABYCAM_TILE"), def, width, height);
     p->dpy = EGL_NO_DISPLAY; p->surf = EGL_NO_SURFACE; p->egl = EGL_NO_CONTEXT;
+    p->vc.surf = EGL_NO_SURFACE; p->vc.blank = 1;
     pthread_mutex_init(&p->gl_lock, NULL);
     if (start_watchdog() != 0 ||
         screen_create_context(&p->ctx, SCREEN_APPLICATION_CONTEXT) != 0) {
@@ -554,6 +620,8 @@ static int draw_blank(screen_egl_present_t *p) {
     return 0;
 }
 
+static int vc_swap(screen_egl_present_t *p);
+
 void cam_present_wipe(void) {
     screen_egl_present_t *p = cur;
     if (!p || pthread_mutex_trylock(&p->gl_lock) != 0) return;
@@ -561,18 +629,161 @@ void cam_present_wipe(void) {
         if (bind_gl(p) == 0) (void)draw_blank(p);
         unbind_gl(p);
     }
+    if (p->vc.win && !p->vc.blank) {
+        if (eglMakeCurrent(p->dpy, p->vc.surf, p->vc.surf, p->egl)) {
+            glViewport(0, 0, VC_W, VC_H);
+            glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            if (vc_swap(p) == 0) { p->vc.blank = 1; p->vc.op = 0.0f; }
+        }
+        unbind_gl(p);
+    }
     pthread_mutex_unlock(&p->gl_lock);
 }
 
-int screen_egl_present_frame(screen_egl_present_t *p, unsigned i, unsigned filled) {
+static void take_picture(screen_egl_present_t *p, unsigned i) {
+    (void)eglWaitNative(EGL_CORE_NATIVE_ENGINE);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->textures[i]);
+    /* Re-target every frame, or this driver keeps a stale chroma plane. */
+    p->image_target(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)p->images[i]);
+}
+
+static void quad(const struct look *k, int win_w, int win_h, float x, float y, float w, float h, float op, float ed) {
     static const GLfloat pos[] = { -1, -1, 1, -1, -1, 1, 1, 1 };
-    const struct look *k;
+    glUseProgram(k->prog);
+    glUniform1i(k->u_tex, 0);
+    glUniform2f(k->u_win, (GLfloat)win_w, (GLfloat)win_h);
+    glUniform2f(k->u_sz, w, h);
+    glUniform2f(k->u_c, x + w * 0.5f, y + h * 0.5f);
+    glUniform2f(k->u_st, op, ed);
+    glEnableVertexAttribArray((GLuint)k->a_pos);
+    glVertexAttribPointer((GLuint)k->a_pos, 2, GL_FLOAT, GL_FALSE, 0, pos);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glFinish();                             /* the decoder reuses the buffer next */
+}
+
+/* ---- driver display ------------------------------------------------------- */
+
+static void vc_close(screen_egl_present_t *p) {
+    struct vc *v = &p->vc;
+    unbind_gl(p);
+    pthread_mutex_lock(&vis_lock);
+    vc_set(0);
+    vc_win = NULL; vc_on = vc_live = vc_adopted = 0;
+    pthread_mutex_unlock(&vis_lock);
+    if (v->surf != EGL_NO_SURFACE) eglDestroySurface(p->dpy, v->surf);
+    if (v->win) screen_destroy_window(v->win);
+    v->surf = EGL_NO_SURFACE; v->win = NULL;
+    v->adopted = v->check_in = 0; v->blank = 1; v->op = 0.0f;
+}
+
+static int vc_swap(screen_egl_present_t *p) {
+    return glGetError() == GL_NO_ERROR && eglSwapBuffers(p->dpy, p->vc.surf) ? 0 : -1;
+}
+
+static int vc_open(screen_egl_present_t *p) {
+    struct vc *v = &p->vc;
+    int one = 1;
+    v->win = make_window(p, VC_DISPLAYABLE, VC_W, VC_H, one);
+    if (!v->win) return -1;
+    v->surf = eglCreateWindowSurface(p->dpy, p->cfg, (EGLNativeWindowType)v->win, NULL);
+    if (v->surf == EGL_NO_SURFACE || !eglMakeCurrent(p->dpy, v->surf, v->surf, p->egl)) return -1;
+    (void)eglSwapInterval(p->dpy, one);
+    (void)screen_set_window_property_iv(v->win, SCREEN_PROPERTY_SWAP_INTERVAL, &one);
+    glViewport(0, 0, VC_W, VC_H);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    if (vc_swap(p) != 0) return -1;
+    v->blank = 1; v->op = 0.0f; v->plain = p->plain;
+    pthread_mutex_lock(&vis_lock);
+    vc_win = v->win; vc_on = 1; vc_live = 0;
+    vc_born_ms = vc_fresh_ms = now_ms();
+    pthread_mutex_unlock(&vis_lock);
+    LOG("driver display window ready\n");
+    return 0;
+}
+
+/* gl_lock held. Trouble here never touches the centre tile: after a few
+ * failures the driver display is simply left alone until CarPlay restarts. */
+static void vc_frame(screen_egl_present_t *p, unsigned i) {
+    struct vc *v = &p->vc;
+    uint64_t now = now_ms();
+    cam_rect_t r;
+    float dt;
+    char mode;
+    int active;
+    pthread_mutex_lock(&vis_lock);
+    active = now < vc_until;
+    mode = vc_mode;
+    pthread_mutex_unlock(&vis_lock);
+    if (!active && (!v->win || v->blank)) return;
+    if (v->fails >= VC_MAX_FAILS || cam_vc_rect(mode, p->src_w, p->src_h, &r) != 0) return;
+    if (!v->win) {
+        if (now < v->retry_ms) return;
+        if (vc_open(p) != 0) goto fail;
+    }
+    if (v->check_in-- <= 0) {
+        if (window_lost(v->win, &v->adopted, VC_DISPLAYABLE)) goto fail;
+        v->check_in = v->adopted ? 20 : 0;
+    }
+    if (!eglMakeCurrent(p->dpy, v->surf, v->surf, p->egl)) goto fail;
+    dt = (float)(now - v->anim_ms);
+    v->anim_ms = now;
+    v->op = toward(v->op, active ? 1.0f : 0.0f, (dt > 100.0f ? 100.0f : dt) / 220.0f);
+    glDisable(GL_BLEND);
+    glViewport(0, 0, VC_W, VC_H);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    if (v->op > 0.0f) {
+        uint64_t t0;
+        take_picture(p, i);
+        glClear(GL_COLOR_BUFFER_BIT);
+        t0 = now_ms();
+        quad(&p->look[v->plain], VC_W, VC_H, (float)r.x, (float)r.y, (float)r.w, (float)r.h, v->op, 0.0f);
+        v->slow_sum += now_ms() - t0;
+        if (++v->slow_n == 30) {
+            unsigned long ms = (unsigned long)(v->slow_sum / v->slow_n);
+            if (!v->slow) LOG("driver display drawing takes %lu ms\n", ms);
+            v->slow = 1; v->slow_sum = 0; v->slow_n = 0;
+            if (ms > SLOW_DRAW_MS && !v->plain) { v->plain = 1; LOG("driver display: plain look\n"); }
+            else if (ms > SLOW_DRAW_MS * 3 / 2) { v->fails = VC_MAX_FAILS; LOG("driver display: too slow, off\n"); vc_close(p); return; }
+        }
+    } else glClear(GL_COLOR_BUFFER_BIT);
+    if (vc_swap(p) != 0) goto fail;
+    v->blank = v->op <= 0.0f;
+    pthread_mutex_lock(&vis_lock);
+    vc_adopted = v->adopted;
+    vc_live = !v->blank;
+    vc_fresh_ms = now_ms();
+    vc_set(1);
+    pthread_mutex_unlock(&vis_lock);
+    return;
+fail:
+    v->fails++;
+    LOG("driver display failed (%d of %d) egl=0x%x errno=%d\n", v->fails, VC_MAX_FAILS, (unsigned)eglGetError(), errno);
+    vc_close(p);
+    v->retry_ms = now_ms() + 1000;
+}
+
+static int tile_frame(screen_egl_present_t *p, unsigned i);
+
+int screen_egl_present_frame(screen_egl_present_t *p, unsigned i, unsigned filled) {
+    int r;
+    if (!p || i >= p->count || !filled) return -1;
+    pthread_mutex_lock(&p->gl_lock);
+    r = tile_frame(p, i);
+    vc_frame(p, i);
+    unbind_gl(p);
+    pthread_mutex_unlock(&p->gl_lock);
+    return r;
+}
+
+/* gl_lock held */
+static int tile_frame(screen_egl_present_t *p, unsigned i) {
     uint64_t t0;
     const char *stage;
     GLenum gl = GL_NO_ERROR;
     int ok = 0, border = 0, want;
-    if (!p || i >= p->count || !filled) return -1;
-    pthread_mutex_lock(&p->gl_lock);
     take_place(p, &border);
     pthread_mutex_lock(&vis_lock);
     want = vis_want;
@@ -580,7 +791,6 @@ int screen_egl_present_frame(screen_egl_present_t *p, unsigned i, unsigned fille
     pthread_mutex_unlock(&vis_lock);
     if (!want && p->blank) {                /* hidden: the decoder runs on, nothing is drawn */
         p->check_in = 0;
-        pthread_mutex_unlock(&p->gl_lock);
         return 0;
     }
     /* Three failures in a row make the sink call recover_output below. */
@@ -588,7 +798,7 @@ int screen_egl_present_frame(screen_egl_present_t *p, unsigned i, unsigned fille
     if (!p->win || p->surf == EGL_NO_SURFACE) goto out;
     if (p->check_in-- <= 0) {
         p->check_in = 0;                    /* still lost? then check again next frame */
-        if (window_lost(p)) goto out;
+        if (window_lost(p->win, &p->adopted, CAM_DISPLAYABLE)) goto out;
         p->check_in = 20;
     }
     stage = "bind";
@@ -601,27 +811,13 @@ int screen_egl_present_frame(screen_egl_present_t *p, unsigned i, unsigned fille
         goto fresh;
     }
     stage = "draw";
-    (void)eglWaitNative(EGL_CORE_NATIVE_ENGINE);
-    glActiveTexture(GL_TEXTURE0);
-    glBindTexture(GL_TEXTURE_EXTERNAL_OES, p->textures[i]);
-    /* Re-target every frame, or this driver keeps a stale chroma plane. */
-    p->image_target(GL_TEXTURE_EXTERNAL_OES, (GLeglImageOES)p->images[i]);
+    take_picture(p, i);
     glDisable(GL_BLEND);
     glViewport(0, 0, p->width, p->height);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    k = &p->look[p->plain];
     t0 = now_ms();
-    glUseProgram(k->prog);
-    glUniform1i(k->u_tex, 0);
-    glUniform2f(k->u_win, (GLfloat)p->width, (GLfloat)p->height);
-    glUniform2f(k->u_sz, p->aw, p->ah);
-    glUniform2f(k->u_c, p->ax + p->aw * 0.5f, p->ay + p->ah * 0.5f);
-    glUniform2f(k->u_st, p->op, p->ed);
-    glEnableVertexAttribArray((GLuint)k->a_pos);
-    glVertexAttribPointer((GLuint)k->a_pos, 2, GL_FLOAT, GL_FALSE, 0, pos);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    glFinish();                             /* the decoder reuses the buffer next */
+    quad(&p->look[p->plain], p->width, p->height, p->ax, p->ay, p->aw, p->ah, p->op, p->ed);
     check_speed(p, now_ms() - t0);
     gl = glGetError();
     if (gl != GL_NO_ERROR) goto out;
@@ -641,8 +837,6 @@ out:
         if (p->failures++ < 3 || p->failures % 120 == 0)
             LOG("frame failed at %s egl=0x%x gl=0x%x\n", stage, (unsigned)eglGetError(), (unsigned)gl);
     }
-    unbind_gl(p);
-    pthread_mutex_unlock(&p->gl_lock);
     return ok ? 0 : -1;
 }
 
@@ -676,6 +870,7 @@ void screen_egl_present_destroy(screen_egl_present_t *p) {
         if (p->look[0].prog) glDeleteProgram(p->look[0].prog);
         if (p->look[1].prog) glDeleteProgram(p->look[1].prog);
         unbind_gl(p);
+        vc_close(p);
         if (p->surf != EGL_NO_SURFACE) eglDestroySurface(p->dpy, p->surf);
         eglDestroyContext(p->dpy, p->egl);
         /* No eglTerminate: on this driver it disturbs the HMI's EGL. */

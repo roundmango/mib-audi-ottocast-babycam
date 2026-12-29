@@ -1,0 +1,110 @@
+diff --git a/arch/arm/efex.S b/arch/arm/efex.S
+index c7a4ac3..979cdd8 100644
+--- a/arch/arm/efex.S
++++ b/arch/arm/efex.S
+@@ -19,12 +19,7 @@ _start:
+ 	stmfd	sp!, {r4, lr}
+ 	bl	.Lclear_bss
+ 
+-	/* BootROM enters with the instruction cache disabled. */
+-	mrc	p15, 0, r0, c1, c0, 0
+-	orr	r0, r0, #(1 << 12)
+-	mcr	p15, 0, r0, c1, c0, 0
+-	isb
+-
++	/* I-cache left as BootROM set it (disabled) for a clean FEL return. */
+ 	bl	main
+ 
+ 	/* Record status and results in the parameter area, keep main's r0. */
+@@ -39,9 +34,10 @@ _start:
+ 	ldr	r0, =_sbss
+ 	ldr	r1, =_ebss
+ 	mov	r2, #0
++.Lclear_bss_loop:
+ 	cmp	r0, r1
+ 	strlo	r2, [r0], #4
+-	blo	.Lclear_bss
++	blo	.Lclear_bss_loop
+ 	bx	lr
+ 
+ 	.size _start, . - _start
+diff --git a/core/uart.c b/core/uart.c
+index a3f9705..3da061f 100644
+--- a/core/uart.c
++++ b/core/uart.c
+@@ -25,6 +25,12 @@
+ 
+ sunxi_serial_t uart_dbg;
+ 
++/* FEL memory-log tee: capture ALL console output into SRAM so it can be read
++ * back over the USB/FEL link without any UART wiring. Lives in .bss (zeroed by
++ * eFEX startup). Read g_fel_memlog over FEL: u32 magic 0x474f4c46, u32 len, data[]. */
++struct fel_memlog { volatile uint32_t magic; volatile uint32_t len; char data[0x3000]; };
++struct fel_memlog g_fel_memlog __attribute__((used));
++
+ #ifdef CONFIG_UART_EARLY_LOG
+ #define UART_EARLY_LOG_BUFFER_SIZE CONFIG_UART_EARLY_LOG_BUFFER_SIZE
+ 
+@@ -75,6 +81,9 @@ static void uart_log_flush_early(void)
+ void uart_log_putchar(void *arg, char c)
+ {
+ 	(void)arg;
++	g_fel_memlog.magic = 0x474f4c46u;
++	if (g_fel_memlog.len < sizeof(g_fel_memlog.data))
++		g_fel_memlog.data[g_fel_memlog.len++] = c;
+ #ifdef CONFIG_VT
+ 	/* mirror the log on the screen once vt_init() ran (vt_putc ignores it before) */
+ 	vt_putc(c);
+diff --git a/drivers/dram/dram-sun8iw21.c b/drivers/dram/dram-sun8iw21.c
+index 53d37b8..0eda03c 100644
+--- a/drivers/dram/dram-sun8iw21.c
++++ b/drivers/dram/dram-sun8iw21.c
+@@ -17,6 +17,9 @@
+ #include <stdint.h>
+ #include <types.h>
+ 
++#ifndef DRIVER_LOG_LEVEL
++#define DRIVER_LOG_LEVEL 5 /* LOG_LEVEL_TRACE: capture full DRAM init trace */
++#endif
+ #include <log.h>
+ 
+ #include <dt2c/driver.h>
+@@ -709,13 +712,11 @@ static void mctl_phy_ac_remapping(const sunxi_dram_t *dram, dram_para_t *para)
+ 	fuse = (readl(dram->registers.sid.base + SYS_EFUSE_REG) & 0xf00) >> 8;
+ 	pr_debug("efuse: 0x%x\n", fuse);
+ 
+-	if (para->dram_type == SUNXI_DRAM_TYPE_DDR2) {
++	/* BCREMAP: this dongle's boot0 never writes the REMAP registers. Select by tpr10: 0 = leave alone, 1/2 = table. */
++	pr_info("BCREMAP sel=%d\n", para->dram_tpr10);
++	if (para->dram_type == SUNXI_DRAM_TYPE_DDR2 || para->dram_tpr10 == 0 || para->dram_tpr10 > 2)
+ 		return;
+-	} else if (fuse == 0x6) {
+-		cfg = ac_remapping_tables[0];
+-	} else {
+-		cfg = ac_remapping_tables[1];
+-	}
++	cfg = ac_remapping_tables[para->dram_tpr10];
+ 
+ 	val = (cfg[1] << 10) | (32 * cfg[0]) | 1 | (cfg[2] << 15) | (cfg[3] << 20) | (cfg[4] << 25);
+ 	writel(val, (dram->registers.mctl_com.base + MCTL_COM_REMAP0));
+@@ -885,6 +886,11 @@ static uint32_t mctl_channel_init(const sunxi_dram_t *dram, uint32_t ch_index, d
+ 		}
+ 	}
+ 
++	pr_info("BCDBG chan mode=%d tpr13=%x para1=%x para2=%x PIR=%x PGSR0=%x\n", dqs_gating_mode, para->dram_tpr13,
++		para->dram_para1, para->dram_para2, readl(dram->registers.mctl_phy.base + MCTL_PHY_PIR), readl(dram->registers.mctl_phy.base + MCTL_PHY_PGSR0));
++	pr_info("BCDBG GSR0 dx0=%x dx1=%x WM0=%x PGCR2=%x DQSGMR=%x\n", readl(dram->registers.mctl_phy.base + MCTL_PHY_DXnGSR0(0)),
++		readl(dram->registers.mctl_phy.base + MCTL_PHY_DXnGSR0(1)), readl(dram->registers.mctl_com.base + MCTL_COM_WORK_MODE0),
++		readl(dram->registers.mctl_phy.base + MCTL_PHY_PGCR2), readl(dram->registers.mctl_phy.base + MCTL_PHY_DQSGMR));
+ 	// Check for training error
+ 	if (readl((dram->registers.mctl_phy.base + MCTL_PHY_PGSR0)) & (1 << 20)) {
+ 		printk(LOG_LEVEL_ERROR, "ZQ calibration error, check external 240 ohm resistor\n");
+diff --git a/soc/sun8iw21/Makefile b/soc/sun8iw21/Makefile
+index 0a7338a..231a35e 100644
+--- a/soc/sun8iw21/Makefile
++++ b/soc/sun8iw21/Makefile
+@@ -1,3 +1,3 @@
+ # SPDX-License-Identifier: GPL-2.0+
+ 
+-apps-efex-y := init_dram
++apps-efex-y := init_dram klaunch

@@ -1,0 +1,7 @@
+#!/bin/sh
+# Restart into FEL (USB loader) without the button: boot0 checks RTC data register 2.
+devmem 0x07090108 32 0x5AA5A55A
+[ "$(devmem 0x07090108 32)" = 0x5AA5A55A ] || { echo "RTC flag did not stick, not restarting"; exit 1; }
+echo "restarting into FEL"; sync; sleep 1
+devmem 0x020500B4 32 0x16AA0001
+devmem 0x020500B8 32 0x16AA0001
