@@ -1,0 +1,25 @@
+#!/bin/busybox sh
+/bin/busybox --install -s /bin
+mount -t proc p /proc; mount -t sysfs s /sys; mount -t devtmpfs d /dev 2>/dev/null
+mount -t configfs c /sys/kernel/config; mount -t debugfs g /sys/kernel/debug 2>/dev/null
+echo "BABYCAM: init running" > /dev/kmsg
+G=/sys/kernel/config/usb_gadget/bc; mkdir -p $G && cd $G
+echo 0x1d6b > idVendor; echo 0x0104 > idProduct; mkdir -p strings/0x409
+echo babycam > strings/0x409/manufacturer; echo "Babycam Dongle" > strings/0x409/product; echo bc0001 > strings/0x409/serialnumber
+mkdir -p configs/c.1/strings/0x409; echo main > configs/c.1/strings/0x409/configuration
+bindudc() { for i in 1 2 3 4 5 6 7 8 9 10; do U=$(ls /sys/class/udc | head -1); [ -n "$U" ] && break; sleep 1; done; echo "$U" > UDC; }
+mkdir functions/acm.0 && ln -s functions/acm.0 configs/c.1/
+mkdir functions/ecm.0 && echo 02:00:00:ba:bc:01 > functions/ecm.0/dev_addr && echo 02:00:00:ba:bc:02 > functions/ecm.0/host_addr && ln -s functions/ecm.0 configs/c.1/
+if ! bindudc; then echo "BABYCAM: serial+net bind failed, serial only" > /dev/kmsg; rm -f configs/c.1/ecm.0; bindudc; fi
+echo "BABYCAM: UDC=$(cat UDC)" > /dev/kmsg
+ifconfig lo up; ifconfig usb0 192.168.77.1 netmask 255.255.255.0 up
+mkdir -p /dev/pts /etc /var/lib/misc /var/run; mount -t devpts p /dev/pts
+# address for the Mac only: no router or DNS offered, so it never becomes the default route
+printf 'start 192.168.77.2\nend 192.168.77.2\ninterface usb0\nmax_leases 1\noption subnet 255.255.255.0\noption lease 86400\n' > /etc/udhcpd.conf
+: > /var/lib/misc/udhcpd.leases; udhcpd -S /etc/udhcpd.conf
+telnetd -b 192.168.77.1 -l /bin/sh	# USB link only
+export PATH=/bin:/usr/sbin HOME=/root PS1='dongle# '
+cd /
+(setsid /bin/camup > /tmp/camup.log 2>&1 </dev/null &)
+# not cttyhack: it reattaches the shell to the active console (ttyS0)
+while :; do setsid sh -c 'exec sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1'; sleep 1; done

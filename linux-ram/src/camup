@@ -1,0 +1,10 @@
+#!/bin/sh
+# Runs at boot: Wi-Fi driver, camera network, relay. Log: /tmp/camup.log
+echo "camup start $(cut -d' ' -f1 /proc/uptime)"
+# After a warm restart the chip is stuck in its old state and the kernel only probes it once: power-cycle + rebind
+for n in 1 2 3; do wifion; ls /sys/bus/sdio/devices | grep -q . && break; echo "chip not found, try $n"; done
+for m in wlanstub aic8800_bsp aic8800_fdrv; do insmod /lib/modules/$m.ko || { echo "insmod $m FAILED"; exit 1; }; done
+i=0; while [ ! -e /sys/class/net/wlan0 ]; do i=$((i+1)); [ $i -gt 15 ] && { echo "no wlan0"; exit 1; }; sleep 1; done
+echo "wlan0 at $(cut -d' ' -f1 /proc/uptime)"
+camap
+echo "camup done $(cut -d' ' -f1 /proc/uptime)"

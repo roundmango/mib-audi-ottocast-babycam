@@ -1,0 +1,9 @@
+/vendor/
+/build/
+/dist/
+/prev/
+hostapd-cam.conf
+*.bin
+*.jar
+*.log
+.DS_Store

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Power-cycle the AIC8800 (PE8 = regon) and rescan its SDIO bus
+c=$(devmem 0x020000C4 32); devmem 0x020000C4 32 $(( (c & ~0xF) | 1 ))
+d=$(devmem 0x020000D0 32); devmem 0x020000D0 32 $(( d & ~0x100 )); sleep 1
+d=$(devmem 0x020000D0 32); devmem 0x020000D0 32 $(( d | 0x100 )); sleep 1
+echo "PE cfg1=$(devmem 0x020000C4 32) dat=$(devmem 0x020000D0 32)"
+P=/sys/bus/platform/drivers/sunxi-mmc; N=$(ls -d /sys/bus/platform/devices/*4021000* | head -1); N=${N##*/}
+D=$(readlink -f /sys/bus/platform/devices/$N/driver); echo "node=$N driver=$D"
+[ -n "$D" ] && { echo $N > $D/unbind; sleep 1; echo $N > $D/bind; }
+sleep 3; for d in /sys/bus/sdio/devices/*; do [ -e $d/vendor ] && echo "$d vendor=$(cat $d/vendor) device=$(cat $d/device)"; done

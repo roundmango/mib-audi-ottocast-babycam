@@ -1,0 +1,13 @@
+interface=wlan0
+driver=nl80211
+ssid=CHANGE_ME
+hw_mode=a
+channel=36
+ieee80211n=1
+ieee80211ac=1
+wmm_enabled=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=CHANGE_ME
+ctrl_interface=/var/run/hostapd

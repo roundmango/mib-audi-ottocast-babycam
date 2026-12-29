@@ -1,0 +1,17 @@
+/* Ottocast dongle (V851s3, 128MB DDR3L), RAM boot only. Flash, SD, LCD and USB host are deliberately off. */
+#include "sun8i-v851s-tinyvision.dts"
+/ {
+	model = "babycam dongle (V851s3)";
+	memory@40000000 { reg = <0x0 0x40000000 0x0 0x8000000>; };
+	chosen { bootargs = "console=ttyS0,115200 loglevel=8 clk_ignore_unused rdinit=/init panic=10"; };
+};
+&spi0 { status = "disabled"; };
+&sdc0 { status = "disabled"; };
+&ehci0 { status = "disabled"; };
+&ohci0 { status = "disabled"; };
+&gmac0 { status = "disabled"; };
+&mdio0 { status = "disabled"; };
+&pwm11 { status = "disabled"; };
+/* Wi-Fi (AIC8800 on SDIO, PE0-PE5). Vendor dtb: wlan_regon = PE8 active high, wlan_hostwake = PE7. */
+/* not a gpio-hog: that defers the whole pinctrl. PE8 is set from userspace instead. */
+&sdc1 { status = "okay"; non-removable; };
