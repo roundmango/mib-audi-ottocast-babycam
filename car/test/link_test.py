@@ -92,6 +92,7 @@ def t_other(sh):
 def t_real(sh):
     import re
     R=os.path.dirname(P)+"/car-check-2026-12-28/run3/"
+    if not os.path.exists(R+"pps.txt"): return {}      # needs logs from a real car, not published
     c=Car(sh); os.remove(c.w+"/pps/usb-0.0.2")
     for m in re.finditer(r"^##### \S*/(usb-\S+)\n(.*?)(?=^#####|\Z)",open(R+"pps.txt").read(),re.S|re.M): c.obj(m[1],m[2])
     a=c.till(up) and "devnum=3 " in c.mounts()[0]; c.end()
